@@ -1,2 +1,2 @@
-# liquid_detection_comp_vis
+# Liquid Detection
 Computer Vision Final Project
