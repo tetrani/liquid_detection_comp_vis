@@ -1,0 +1,396 @@
+import cv2
+import depthai as dai
+import numpy as np
+import time
+from pathlib import Path
+from datetime import datetime
+
+
+# ======================================
+# SECTION 1 - SETTINGS
+# ======================================
+
+folder = Path(__file__).parent
+
+# Folder for saved photographs
+image_folder = folder / "bottle_images"
+image_folder.mkdir(exist_ok=True)
+
+# Bottle heights in mm
+height_cap_off = 215.0
+height_cap_on = 221.0
+
+# Height when the cap is sitting on the neck badly (not screwed on, incorrectly fitted)
+height_cap_loose = 234.0
+
+# PASS only if the height is between these two cut-offs (halfway points)
+#   below cutoff_low  = CAP OFF
+#   above cutoff_high = CAP NOT FITTED PROPERLY
+cutoff_low = (height_cap_off + height_cap_on) / 2
+cutoff_high = (height_cap_on + height_cap_loose) / 2
+
+#number of pixels representing one milimetre. 
+#from real life measurement
+pixels_per_mm = 1.75
+
+# Camera settings 
+camera_size = (640, 480)
+
+# Inspect every 5 seconds 
+inspection_time = 5
+
+# The height is measured on every frame and the middle value of the
+# last few readings is used, so the result doesn't jump around
+how_many = 15
+recent_heights = []
+
+
+# ======================================
+# SECTION 2 - CAMERA CALIBRATION
+# ======================================
+
+calibration_file = folder / "camera_calibration.npz"
+
+camera_matrix = None
+distortion = None
+
+if calibration_file.exists():
+    calibration = np.load(calibration_file)
+    camera_matrix = calibration["camera_matrix"]
+    distortion = calibration["distortion_coefficients"]
+else:
+    print("No camera_calibration.npz found - running without undistortion")
+
+
+# ======================================
+# SECTION 3 - FIND THE BOTTLE
+# ======================================
+""" 
+    Same as stage one, but is different as the search area is bigger
+"""
+def measure_bottle(image):
+
+    height, width = image.shape[:2]
+
+    # Grey, blurred and edges
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 35, 110)
+
+    # Only search the middle area
+    left_limit = int(width * 0.15)
+    right_limit = int(width * 0.85)
+    top_limit = int(height * 0.05)
+    bottom_limit = int(height * 0.95)
+
+    # Find the left and right sides of the bottle
+    sobel = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    sobel = cv2.GaussianBlur(np.abs(sobel), (5, 5), 0)
+
+    columns = np.sum(sobel[top_limit:bottom_limit, :], axis=0)
+    columns[:left_limit] = 0
+    columns[right_limit:] = 0
+
+    columns = cv2.GaussianBlur(
+        columns.reshape(1, -1), (31, 1), 0
+    ).flatten()
+
+    centre = width // 2
+
+    left_side = columns[left_limit:centre]
+    right_side = columns[centre:right_limit]
+
+    if len(left_side) == 0 or len(right_side) == 0:
+        return None
+
+    bottle_left = left_limit + int(np.argmax(left_side))
+    bottle_right = centre + int(np.argmax(right_side))
+
+    if bottle_right - bottle_left < width * 0.08:
+        return None
+
+    # Look down a thin strip through the middle of the bottle
+    middle = (bottle_left + bottle_right) // 2
+
+    left_strip = max(0, middle - 15)
+    right_strip = min(width, middle + 15)
+
+    strip = edges[top_limit:bottom_limit, left_strip:right_strip]
+
+    row_counts = np.sum(strip > 0, axis=1)
+    rows = np.where(row_counts >= 3)[0]
+
+    if len(rows) == 0:
+        return None
+
+    bottle_bottom = top_limit + int(rows[-1])
+
+    wide_left = max(0, bottle_left - 25)
+    wide_right = min(width, bottle_right + 25)
+
+    wide_strip = edges[top_limit:bottom_limit, wide_left:wide_right]
+
+    wide_counts = np.sum(wide_strip > 0, axis=1)
+    wide_rows = np.where(wide_counts >= 4)[0]
+
+    bottle_top = top_limit + int(rows[0])
+
+    if len(wide_rows) > 0:
+        bottle_top = min(bottle_top, top_limit + int(wide_rows[0]))
+
+    if bottle_bottom - bottle_top <= height * 0.40:
+        return None
+
+    return bottle_left, bottle_right, bottle_top, bottle_bottom
+
+
+# ======================================
+# SECTION 4 - RESULTS PANEL
+# ======================================
+""" 
+    Same as stage one but differnt info displayed
+    This stage shows overall bottle height and cap detection condition
+"""
+def make_panel(height, status, reason, height_text):
+
+    panel = np.full((height, 300, 3), 35, dtype=np.uint8)
+
+    if status == "PASS":
+        colour = (0, 255, 0)
+    elif status == "FAIL":
+        colour = (0, 0, 255)
+    else:
+        colour = (0, 165, 255)
+
+    cv2.putText(panel, "BOTTLE CAP CHECK", (12, 32),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+
+    cv2.putText(panel, status, (12, 91),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.66, colour, 2)
+
+    # Split long messages into lines
+    message = ""
+    message_lines = []
+
+    for word in reason.split():
+        if len(message + " " + word) > 27:
+            message_lines.append(message)
+            message = word
+        else:
+            message = (message + " " + word).strip()
+
+    if message:
+        message_lines.append(message)
+
+    for i, line in enumerate(message_lines[:3]):
+        cv2.putText(panel, line, (12, 118 + i * 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.49, (225, 225, 225), 1)
+
+    if height_text is not None:
+        cv2.putText(panel, height_text, (12, 205),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+    else:
+        cv2.putText(panel, "Height: --", (12, 205),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (180, 180, 180), 1)
+
+    cv2.putText(panel, f"PASS: {cutoff_low:.1f} - {cutoff_high:.1f} mm", (12, 255),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (230, 230, 230), 1)
+
+    cv2.putText(panel, f"CAP OFF: {height_cap_off:.0f} mm", (12, 282),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (200, 200, 200), 1)
+
+    cv2.putText(panel, f"CAP ON: {height_cap_on:.0f} mm", (12, 304),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (200, 200, 200), 1)
+
+    cv2.putText(panel, f"CAP CROOKED: {height_cap_loose:.0f} mm", (12, 326),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (200, 200, 200), 1)
+
+    cv2.putText(panel, "S: Save", (12, height - 70),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 180, 180), 1)
+    cv2.putText(panel, "I: Inspect now", (12, height - 46),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 180, 180), 1)
+    cv2.putText(panel, "Q: Quit", (12, height - 26),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 180, 180), 1)
+
+    return panel
+
+
+# ======================================
+# SECTION 5 - INSPECT THE BOTTLE
+# ======================================
+
+def inspect_bottle(image):
+
+    height = image.shape[0]
+
+    result_image = image.copy()
+
+    found = measure_bottle(image)
+
+    if found is None:
+        reason = "Bottle not detected"
+        print("   reason:", reason)
+        panel = make_panel(height, "INSPECTION ERROR", reason, None)
+        return result_image, panel, "INSPECTION ERROR", reason
+
+    bottle_left, bottle_right, bottle_top, bottle_bottom = found
+
+    # Draw the bottle and the top and bottom measurement lines
+    cv2.rectangle(result_image, (bottle_left, bottle_top),
+                  (bottle_right, bottle_bottom), (255, 0, 0), 2)
+
+    cv2.line(result_image, (bottle_left, bottle_top),
+             (bottle_right, bottle_top), (255, 255, 0), 2)
+
+    cv2.line(result_image, (bottle_left, bottle_bottom),
+             (bottle_right, bottle_bottom), (255, 255, 0), 2)
+
+    # Use the middle value of the recent readings
+    if len(recent_heights) > 0:
+        height_in_pixels = int(np.median(recent_heights))
+    else:
+        height_in_pixels = bottle_bottom - bottle_top
+
+    # Convert pixels into millimetres
+    height_in_mm = height_in_pixels / pixels_per_mm
+    height_text = f"Height: {height_in_mm:.1f} mm"
+
+    if height_in_mm < cutoff_low:
+        status = "FAIL"
+        reason = "CAP OFF"
+    elif height_in_mm > cutoff_high:
+        status = "FAIL"
+        reason = "CAP NOT FITTED PROPERLY"
+    else:
+        status = "PASS"
+        reason = "CAP ON"
+
+    print("   height:", round(height_in_mm, 1), "mm")
+
+    panel = make_panel(height, status, reason, height_text)
+
+    return result_image, panel, status, reason
+
+
+# ======================================
+# SECTION 6 - START CAMERA
+# ======================================
+
+with dai.Pipeline() as pipeline:
+
+    camera = pipeline.create(dai.node.Camera).build()
+
+    video_queue = camera.requestOutput(
+        camera_size,
+        type=dai.ImgFrame.Type.BGR888i
+    ).createOutputQueue()
+
+    pipeline.start()
+
+    print("Bottle cap inspection started")
+    print("Press S to save, I to inspect now, Q to quit")
+
+    last_inspection = time.monotonic()
+
+    saved_detection = None
+    saved_panel = None
+
+    # ======================================
+    # SECTION 7 - LIVE CAMERA LOOP
+    # ======================================
+
+    while pipeline.isRunning():
+
+        frame = video_queue.get()
+        image = frame.getCvFrame()
+
+        # Correct camera distortion
+        if camera_matrix is not None:
+            image = cv2.undistort(image, camera_matrix, distortion)
+
+  
+        found = measure_bottle(image)
+
+        if found is not None:
+            recent_heights.append(found[3] - found[2])
+
+            if len(recent_heights) > how_many:
+                recent_heights.pop(0)
+
+        current_time = time.monotonic()
+        elapsed = current_time - last_inspection
+        countdown = max(0, inspection_time - elapsed)
+
+        if elapsed >= inspection_time:
+
+            (
+                saved_detection,
+                saved_panel,
+                status,
+                reason
+            ) = inspect_bottle(image)
+
+            last_inspection = time.monotonic()
+            countdown = inspection_time
+
+            print("Inspection:", status, "-", reason)
+
+        # ======================================
+        # SECTION 8 - DISPLAY RESULTS
+        # ======================================
+
+        if saved_detection is None:
+
+            detection = image.copy()
+
+            panel = np.full((camera_size[1], 300, 3), 35, dtype=np.uint8)
+
+            cv2.putText(panel, "BOTTLE CAP CHECK", (12, 32),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+
+            cv2.putText(panel, "WAITING FOR RESULT", (12, 91),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 165, 255), 2)
+
+        else:
+
+            detection = saved_detection.copy()
+            panel = saved_panel.copy()
+
+        cv2.putText(panel, f"Next inspection: {countdown:.1f}s", (12, 365),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
+
+        cv2.putText(panel, f"Updates every {inspection_time} seconds", (12, 388),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.43, (185, 185, 185), 1)
+
+        display = np.hstack((image, panel, detection))
+
+        cv2.imshow("Live Bottle Cap Inspection", display)
+
+        # ======================================
+        # SECTION 9 - KEYBOARD CONTROLS
+        # ======================================
+
+        key = cv2.waitKey(1) & 0xFF
+
+        # Inspect immediately
+        if key == ord("i"):
+            last_inspection = 0
+
+        # Save screenshot
+        if key == ord("s"):
+
+            filename = image_folder / (
+                "cap_inspection_"
+                + datetime.now().strftime("%Y%m%d_%H%M%S")
+                + ".jpg"
+            )
+
+            cv2.imwrite(str(filename), display)
+            print("Saved:", filename)
+
+        # Quit
+        if key == ord("q") or key == 27:
+            break
+
+cv2.destroyAllWindows()
+print("Camera stopped")
