@@ -1,0 +1,501 @@
+import cv2 #load openCV
+import depthai as dai #Loads DepthAI for OAK camera
+import numpy as np #for maths
+import time #for timer inbetween bottle scans
+from pathlib import Path #to help build file paths (when saving an image)
+from datetime import datetime #date&time on saved images
+
+
+# ======================================
+# SECTION 1 - SETTINGS
+# ======================================
+
+folder = Path(__file__).parent #
+
+# Folder for saved photographs
+image_folder = folder / "bottle_images"
+image_folder.mkdir(exist_ok=True)
+
+# Real Bottle measurements (mm)
+full_height = 216.0
+target_height = 176.0
+
+# THRESHOLDS
+# PASS range in millimetres of liquid height 
+pass_min_mm = 172.5
+pass_max_mm = 179.5
+
+#converting heights into percent
+minimum_fill = pass_min_mm / target_height * 100
+maximum_fill = pass_max_mm / target_height * 100
+
+# Camera settings
+#resolution
+camera_size = (640, 480)
+
+# Inspect every 5 seconds 
+inspection_time = 5
+
+# Show extra detection windows
+show_debug = True
+
+#minimum brightness needed for the waterline
+minimum_waterline_strength = 2.0
+
+#threshold for liq height range. fraction of target liq height
+search_low = 0.75
+search_high = 1.10
+
+
+measured_good_bottle = 176.3
+calibration_factor = target_height / measured_good_bottle
+
+#min strenght for a possible waterline
+lowest_peak_fraction = 0.40
+
+
+# ======================================
+# SECTION 2 - CAMERA CALIBRATION
+# ======================================
+#load calibration folder
+calibration = np.load(folder / "camera_calibration.npz")
+
+camera_matrix = calibration["camera_matrix"]
+distortion = calibration["distortion_coefficients"]
+
+# check calibration & camera resolutions match
+if "image_size" in calibration.files:
+    calibrated_size = tuple(int(v) for v in calibration["image_size"])
+    if calibrated_size != camera_size:
+        print(
+            "WARNING: calibration was made at",
+            calibrated_size,
+            "but camera is",
+            camera_size,
+            "- undistortion will be wrong!"
+        )
+
+
+# ======================================
+# SECTION 3 - RESULTS PANEL
+# ======================================
+
+def make_panel(height, status, reason, liquid_height, fill_percentage):
+    """
+    Result panel displayed beside camera feed. 
+    """
+
+    #Dark grey panel
+    panel = np.full((height, 300, 3), 35, dtype=np.uint8)
+
+    #Colour based off of inspection result 
+    if status == "PASS":
+        colour = (0, 255, 0)
+    elif status == "FAIL":
+        colour = (0, 0, 255)
+    else:
+        colour = (0, 165, 255)
+
+    #Inspection title
+    cv2.putText(panel, "BOTTLE INSPECTION", (12, 32),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+
+    #Display PASS, FAIL, INSPECTION ERROR (cant find bottle)
+    cv2.putText(panel, status, (12, 91),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.66, colour, 2)
+
+    # Split long messages into lines
+    message = ""
+    message_lines = []
+
+    for word in reason.split():
+        if len(message + " " + word) > 27:
+            message_lines.append(message)
+            message = word
+        else:
+            message = (message + " " + word).strip()
+
+    if message:
+        message_lines.append(message)
+
+    #display reason for inspection resilt
+    for i, line in enumerate(message_lines[:3]):
+        cv2.putText(panel, line, (12, 118 + i * 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.49, (225, 225, 225), 1)
+
+    #display measured liq heifht and fill percent
+    if liquid_height is not None:
+        cv2.putText(panel, f"Height: {liquid_height:.1f} mm", (12, 205),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+        cv2.putText(panel, f"Fill: {fill_percentage:.1f}%", (12, 241),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+    else:
+        #display if measurement fails 'placeholder'
+        cv2.putText(panel, "Height: --", (12, 205),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (180, 180, 180), 1)
+        cv2.putText(panel, "Fill: --", (12, 241),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (180, 180, 180), 1)
+
+    #calculate acceptable height range 
+    minimum_height = target_height * minimum_fill / 100
+    maximum_height = target_height * maximum_fill / 100
+
+    #display target height and PASS tolerance
+    cv2.putText(panel, f"Target: {target_height:.1f} mm", (12, 306),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (230, 230, 230), 1)
+
+    cv2.putText(panel, f"PASS: {minimum_height:.1f} - {maximum_height:.1f} mm",
+                (12, 333), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (230, 230, 230), 1)
+
+    #display the keyboard controls
+    cv2.putText(panel, "S: Save", (12, height - 78),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 180, 180), 1)
+    cv2.putText(panel, "I: Inspect now", (12, height - 52),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 180, 180), 1)
+    cv2.putText(panel, "Q: Quit", (12, height - 26),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 180, 180), 1)
+
+    return panel
+
+
+# ======================================
+# SECTION 4 - INSPECT THE BOTTLE
+# ======================================
+
+"""
+    Performs the liquid height inspection. 
+    Detects bottle boundaries using Sobel X and Canny, 
+    Identifies the liquid surface using brightness changes, 
+    Converts measurement into mm
+"""
+def inspect_bottle(image):
+    #image dimentions
+    height, width = image.shape[:2]
+
+    #copy for taking detection results from
+    result_image = image.copy()
+
+    #Greyscale
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    #Gaussian blur
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    #Canny edge detector
+    edges = cv2.Canny(blurred, 35, 110)
+
+    #debugging- blank images
+    bottle_mask = np.zeros((height, width), dtype=np.uint8)
+    waterline_edges = np.zeros_like(edges)
+
+    # ==========================================
+    #          ERROR HANDLING                  
+    #===========================================
+    """
+        Function for handling inspection errors. displays error reason 
+        & returns inspection images w/o valid liquid height measurement.
+    """
+    def error(reason):
+        print("   reason:", reason)
+        panel = make_panel(height, "INSPECTION ERROR", reason, None, None)
+        return (result_image, panel, bottle_mask, waterline_edges,
+                "INSPECTION ERROR", reason)
+
+    # ===========================================
+    # STEP 1- DETECT BOTTLE SIDES
+    #===========================================
+    """
+        Sobel X finds changes in image intensity
+        horizontally and finds left & right bottle
+        boundaries.
+    """
+
+    sobel = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    #using gradient values
+    sobel = cv2.GaussianBlur(np.abs(sobel), (5, 5), 0)
+
+    #expected bottle area
+    left_limit = int(width * 0.15)
+    right_limit = int(width * 0.85)
+    top_limit = int(height * 0.10)
+    bottom_limit = int(height * 0.95)
+
+    #sum sobel values vertically to find strong columns
+    columns = np.sum(sobel[top_limit:bottom_limit, :], axis=0)
+
+    #for outside the search region
+    columns[:left_limit] = 0
+    columns[right_limit:] = 0
+
+    #smooth column strenghts
+    columns = cv2.GaussianBlur(
+        columns.reshape(1, -1), (31, 1), 0
+    ).flatten()
+
+    #divide the image into left & right half
+    centre = width // 2
+
+    left_side = columns[left_limit:centre]
+    right_side = columns[centre:right_limit]
+
+    #check that both sides can be searched
+    if len(left_side) == 0 or len(right_side) == 0:
+        return error("Bottle not detected")
+
+    bottle_left = left_limit + int(np.argmax(left_side))
+    bottle_right = centre + int(np.argmax(right_side))
+    bottle_width = bottle_right - bottle_left
+
+    if bottle_width < width * 0.08:
+        return error("Bottle boundaries too close")
+
+    # ===========================================
+    # STEP 2- DETECT TOP & BOTTOM
+    #===========================================
+
+    centre_x = (bottle_left + bottle_right) // 2
+    strip_width = 15
+
+    left_strip = max(0, centre_x - strip_width)
+    right_strip = min(width, centre_x + strip_width)
+
+    middle_edges = edges[:, left_strip:right_strip]
+    row_edges = np.sum(middle_edges > 0, axis=1)
+
+    rows = np.where(row_edges >= 3)[0]
+
+    # Only accept rows inside the allowed search area
+    rows = rows[(rows >= top_limit) & (rows <= bottom_limit)]
+
+    if len(rows) == 0:
+        return error("Bottle top and bottom not detected")
+
+    bottle_top = int(rows[0])
+    bottle_bottom = int(rows[-1])
+    bottle_height = bottle_bottom - bottle_top
+
+    if bottle_height <= height * 0.40:
+        return error("Bottle height too small")
+
+    # Draw bottle rectangle and mask
+    cv2.rectangle(result_image, (bottle_left, bottle_top),
+                  (bottle_right, bottle_bottom), (255, 0, 0), 2)
+    cv2.rectangle(bottle_mask, (bottle_left, bottle_top),
+                  (bottle_right, bottle_bottom), 255, -1)
+
+    # ===========================================
+    # STEP 3- DEFINE WATERLINE SEARCH AREA
+    #============================================
+
+    inner_left = int(bottle_left + bottle_width * 0.25)
+    inner_right = int(bottle_left + bottle_width * 0.75)
+
+    cv2.rectangle(result_image, (inner_left, bottle_top),
+                  (inner_right, bottle_bottom), (255, 255, 0), 1)
+
+    # Canny edges in the search area 
+    search_mask = np.zeros_like(edges)
+    search_mask[bottle_top:bottle_bottom, inner_left:inner_right] = 255
+    waterline_edges = cv2.bitwise_and(edges, search_mask)
+
+    # ===========================================
+    # STEP 4- DETECT LIQUID SURFACE
+    #===========================================
+
+    strip = gray[bottle_top:bottle_bottom, inner_left:inner_right]
+
+    # Average brightness of each row, smoothed
+    profile = strip.mean(axis=1).astype(np.float32)
+    profile = cv2.GaussianBlur(
+        profile.reshape(-1, 1), (1, 9), 0
+    ).flatten()
+
+    gradient = np.abs(np.gradient(profile))
+
+    mm_per_pixel = full_height / bottle_height
+
+    # Height (mm) of each row above the bottom of the bottle
+    mm_above_bottom = (len(gradient) - np.arange(len(gradient))) * mm_per_pixel * calibration_factor
+
+    # Only allow waterlines where liquid could realistically be
+    allowed = (
+        (mm_above_bottom >= target_height * search_low)
+        & (mm_above_bottom <= target_height * search_high)
+    )
+    gradient[~allowed] = 0
+
+    peak = float(np.max(gradient))
+
+    if peak < minimum_waterline_strength:
+        return error("No clear waterline found")
+
+    # Take the LOWEST strong change (remove neck)
+    strong = np.where(gradient >= peak * lowest_peak_fraction)[0]
+    lowest = int(strong[-1])
+
+    lo = max(0, lowest - 8)
+    hi = min(len(gradient), lowest + 9)
+    best_index = lo + int(np.argmax(gradient[lo:hi]))
+
+    waterline = bottle_top + best_index
+
+    print(
+        "   DEBUG top_y =", bottle_top,
+        "| bottom_y =", bottle_bottom,
+        "| bottle_px =", bottle_height,
+        "| waterline_y =", waterline,
+        "| mm/px =", round(mm_per_pixel, 3),
+        "| waterline at", round(mm_above_bottom[best_index], 1), "mm"
+    )
+
+
+    cv2.line(result_image, (inner_left, waterline),
+             (inner_right, waterline), (0, 255, 0), 2)
+
+    # ===========================================
+    # STEP 5- CALC LIQ HEIGHT
+    #===========================================
+
+    mm_per_pixel = full_height / bottle_height
+
+    liquid_pixels = bottle_bottom - waterline
+    liquid_height = liquid_pixels * mm_per_pixel * calibration_factor
+
+    fill_percentage = (liquid_height / target_height) * 100
+
+    # ===========================================
+    # STEP 6- PASS//FAIL
+    #===========================================
+    if minimum_fill <= fill_percentage <= maximum_fill:
+        status = "PASS"
+        reason = "Within tolerance"
+    elif fill_percentage < minimum_fill:
+        status = "FAIL"
+        reason = "UNDERFILLED"
+    else:
+        status = "FAIL"
+        reason = "OVERFILLED"
+
+    panel = make_panel(height, status, reason, liquid_height, fill_percentage)
+
+    return result_image, panel, bottle_mask, waterline_edges, status, reason
+
+
+# ======================================
+# SECTION 5 - START CAMERA
+# ======================================
+
+with dai.Pipeline() as pipeline:
+
+    camera = pipeline.create(dai.node.Camera).build()
+
+    video_queue = camera.requestOutput(
+        camera_size,
+        type=dai.ImgFrame.Type.BGR888i
+    ).createOutputQueue()
+
+    pipeline.start()
+
+    print("Bottle inspection started")
+    print("Press S to save, I to inspect now, Q to quit")
+
+    last_inspection = time.monotonic()
+
+    saved_detection = None
+    saved_panel = None
+    saved_mask = None
+    saved_edges = None
+
+    # ======================================
+    # SECTION 6 - LIVE CAMERA LOOP
+    # ======================================
+
+    while pipeline.isRunning():
+
+        frame = video_queue.get()
+        image = frame.getCvFrame()
+
+        # Correct camera distortion
+        image = cv2.undistort(image, camera_matrix, distortion)
+
+        current_time = time.monotonic()
+        elapsed = current_time - last_inspection
+        countdown = max(0, inspection_time - elapsed)
+
+        if elapsed >= inspection_time:
+
+            (
+                saved_detection,
+                saved_panel,
+                saved_mask,
+                saved_edges,
+                status,
+                reason
+            ) = inspect_bottle(image)
+
+            last_inspection = time.monotonic()
+            countdown = inspection_time
+
+            print("Inspection:", status, "-", reason)
+
+        # ======================================
+        # SECTION 7 - DISPLAY RESULTS
+        # ======================================
+
+        if saved_detection is None:
+
+            detection = image.copy()
+
+            panel = np.full((480, 300, 3), 35, dtype=np.uint8)
+
+            cv2.putText(panel, "BOTTLE INSPECTION", (12, 32),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+
+            cv2.putText(panel, "WAITING FOR RESULT", (12, 91),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 165, 255), 2)
+
+        else:
+
+            detection = saved_detection.copy()
+            panel = saved_panel.copy()
+
+        cv2.putText(panel, f"Next inspection: {countdown:.1f}s", (12, 378),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
+
+        cv2.putText(panel, f"Updates every {inspection_time} seconds", (12, 402),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.43, (185, 185, 185), 1)
+
+        display = np.hstack((image, panel, detection))
+
+        cv2.imshow("Live Bottle Inspection", display)
+
+        if show_debug and saved_mask is not None:
+            cv2.imshow("Bottle Detection Mask", saved_mask)
+            cv2.imshow("Masked Canny Edges", saved_edges)
+
+        # ======================================
+        # SECTION 8 - KEYBOARD CONTROLS
+        # ======================================
+
+        key = cv2.waitKey(1) & 0xFF
+
+        # Inspect immediately
+        if key == ord("i"):
+            last_inspection = 0
+
+        # Save screenshot
+        if key == ord("s"):
+
+            filename = image_folder / (
+                "inspection_"
+                + datetime.now().strftime("%Y%m%d_%H%M%S")
+                + ".jpg"
+            )
+
+            cv2.imwrite(str(filename), display)
+            print("Saved:", filename)
+
+        # Quit
+        if key == ord("q") or key == 27:
+            break
+
+cv2.destroyAllWindows()
+print("Camera stopped")
